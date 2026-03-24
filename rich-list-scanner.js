@@ -10,7 +10,7 @@ const path = require('path');
 
 const RPC_URL = 'http://127.0.0.1:19112';
 const RPC_USER = 'trianglesrpc';
-const RPC_PASS = 'xK7mNp4QvR8sWjY2bTdL9eAf';
+const RPC_PASS = 'rpc$(openssl rand -hex 16)';
 
 const DATA_DIR = path.join(__dirname, 'data');
 const STATE_FILE = path.join(DATA_DIR, 'scanner-state.json');
@@ -96,7 +96,9 @@ async function processBlock(height, balances) {
     const block = await rpc('getblock', [blockHash, true]);
 
     for (const txid of block.tx) {
-      const tx = await rpc('getrawtransaction', [txid, 1]);
+      // txid might be an object in some RPC versions, extract string if needed
+      const txidStr = typeof txid === 'string' ? txid : txid.txid || txid;
+      const tx = await rpc('getrawtransaction', [txidStr, 1]);
 
       // Subtract inputs (spent)
       if (tx.vin) {
