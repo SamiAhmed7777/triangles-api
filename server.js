@@ -90,8 +90,8 @@ app.get('/rest/chaininfo', async (req, res) => {
       chain: info.testnet ? 'test' : 'main',
       blocks: info.blocks,
       bestblockhash,
-      difficulty: typeof difficulty === 'object' ? difficulty : { 'proof-of-work': difficulty, 'proof-of-stake': 0 },
-      moneysupply: supply.total_amount || 0
+      difficulty: typeof difficulty === 'object' ? difficulty : { 'proof-of-work': difficulty, 'proof-of-stake': difficulty },
+      moneysupply: info.moneysupply || supply.total_amount || 0
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
