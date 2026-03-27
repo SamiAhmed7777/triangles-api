@@ -7,7 +7,7 @@ const PORT = process.env.PORT || 3051;
 
 const RPC_URL = 'http://127.0.0.1:19112';
 const RPC_USER = 'trianglesrpc';
-const RPC_PASS = 'rpc$(openssl rand -hex 16)';
+const RPC_PASS = 'xK7mNp4QvR8sWjY2bTdL9eAf';
 
 // Cache for expensive RPC calls
 const cache = {};
