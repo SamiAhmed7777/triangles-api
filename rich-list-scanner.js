@@ -10,7 +10,7 @@ const path = require('path');
 
 const RPC_URL = 'http://127.0.0.1:19112';
 const RPC_USER = 'trianglesrpc';
-const RPC_PASS = 'rpc$(openssl rand -hex 16)';
+const RPC_PASS = '2KVK2FvLZBW9Hxv4a2Uj3dMRDAXdh4ei6S5tdZ3z2Mme';
 
 const DATA_DIR = path.join(__dirname, 'data');
 const STATE_FILE = path.join(DATA_DIR, 'scanner-state.json');
