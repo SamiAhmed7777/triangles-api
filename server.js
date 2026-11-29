@@ -9,6 +9,17 @@ const RPC_URL = 'http://127.0.0.1:19112';
 const RPC_USER = 'trianglesrpc';
 const RPC_PASS = '2KVK2FvLZBW9Hxv4a2Uj3dMRDAXdh4ei6S5tdZ3z2Mme';
 
+// RPC client settings (item 55). The node serves at most 8 concurrent RPC
+// connections and answers a 9th with a 503 ("too many concurrent RPC
+// connections (max 8) ... retry"). The API keeps its own calls at 4 at most,
+// so it waits its turn instead of being refused and leaves 4 connections to
+// the other clients of this host; it retries once when the node is busy with
+// theirs; and no call is waited on forever. The poll keeps its 5 second rhythm.
+const RPC_TIMEOUT_MS = parseInt(process.env.TRI_RPC_TIMEOUT_MS, 10) || 15000;
+const RPC_MAX_INFLIGHT = parseInt(process.env.TRI_RPC_MAX_INFLIGHT, 10) || 4;
+const RPC_RETRY_WAIT_MS = parseInt(process.env.TRI_RPC_RETRY_WAIT_MS, 10) || 250;
+const POLL_MS = parseInt(process.env.TRI_POLL_MS, 10) || 5000;
+
 // Cache for expensive RPC calls
 const cache = {};
 const CACHE_TTL = 15000; // 15 seconds
@@ -46,21 +57,68 @@ async function cachedRpc(key, fn) {
 app.use(cors());
 app.use(express.json());
 
-// RPC helper
+// RPC helper. One slot of RPC_MAX_INFLIGHT is held for the whole call (a
+// retry included); callers past the ceiling wait in arrival order. The count
+// rises by one in acquireSlot() when a slot is free; releaseSlot() either
+// hands the slot to the oldest waiter (the count stays) or lowers it by one.
+let rpcInflight = 0;
+const rpcWaiting = [];             // resolvers, oldest first
+
+function acquireSlot() {
+  if (rpcInflight < RPC_MAX_INFLIGHT) {
+    rpcInflight += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    rpcWaiting.push(resolve);       // releaseSlot() hands this caller its slot
+  });
+}
+
+function releaseSlot() {
+  const next = rpcWaiting.shift();
+  if (next) next();                // the slot passes to the next caller
+  else rpcInflight -= 1;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Only the node's own answer "too many concurrent RPC connections" is retried.
+// Any other failure (a timeout, a 5xx without that message, a transport error)
+// is logged and thrown as before this change.
+const isRefusal = (message) => /too many concurrent RPC connections/.test(String(message));
+
 async function rpc(method, params = []) {
+  await acquireSlot();
   try {
-    const response = await axios.post(RPC_URL, {
-      jsonrpc: '1.0',
-      id: 'triangles-api',
-      method,
-      params
-    }, {
-      auth: { username: RPC_USER, password: RPC_PASS }
-    });
-    return response.data.result;
-  } catch (error) {
-    console.error(`RPC error (${method}):`, error.response?.data || error.message);
-    throw new Error(error.response?.data?.error?.message || error.message);
+    for (let attempt = 0; ; attempt += 1) {
+      let refusal = null;
+      try {
+        const response = await axios.post(RPC_URL, {
+          jsonrpc: '1.0',
+          id: 'triangles-api',
+          method,
+          params
+        }, {
+          auth: { username: RPC_USER, password: RPC_PASS },
+          timeout: RPC_TIMEOUT_MS
+        });
+        return response.data.result;
+      } catch (error) {
+        const message = error.response?.data?.error?.message || error.message;
+        if (!isRefusal(error.response?.data?.error?.message)) {
+          console.error(`RPC error (${method}):`, error.response?.data || error.message);
+          throw new Error(message);
+        }
+        refusal = message;
+        if (attempt > 0) {
+          console.error(`RPC error (${method}): refused twice by the node - ${refusal}`);
+          throw new Error(refusal);
+        }
+      }
+      console.warn(`RPC refused by the node (${method}): ${refusal} - retrying once`);
+      await sleep(RPC_RETRY_WAIT_MS);
+    }
+  } finally {
+    releaseSlot();
   }
 }
 
@@ -69,16 +127,18 @@ async function rpc(method, params = []) {
 // Triangles has a transparent ledger (addressindex/txindex enabled), so these
 // are public. Privacy in Triangles is network-level (Tor) + encrypted SMSG
 // messaging, not shielded transactions, so surfacing per-block addresses is fine.
+// Returns how many transaction lookups failed (0 = the list is complete).
 async function attachAddresses(block) {
-  if (!block || !Array.isArray(block.tx)) return block;
+  if (!block || !Array.isArray(block.tx)) return 0;
   const addrSet = new Set();
+  let failed = 0;
   for (const entry of block.tx.slice(0, 50)) {
     // getblock(verbose) gives full tx objects here; fall back to a lookup if
     // we only got a txid string.
     let tx = entry;
     if (typeof entry === 'string') {
       try { tx = await rpc('getrawtransaction', [entry, 1]); }
-      catch (e) { continue; }
+      catch (e) { failed += 1; continue; }
     }
     for (const vout of ((tx && tx.vout) || [])) {
       const addrs = vout.scriptPubKey && vout.scriptPubKey.addresses;
@@ -86,18 +146,31 @@ async function attachAddresses(block) {
     }
   }
   block.addresses = Array.from(addrSet);
-  return block;
+  return failed;
 }
 
 // getblock + address enrichment, cached by hash (blocks are immutable).
+// Concurrent requests for one block share a single enrichment (through the
+// inflight map declared next to the cache above). A block whose transaction
+// lookups failed is answered as it is but not cached, so the next request
+// asks again.
 async function getEnrichedBlock(hash) {
   const key = 'eblock:' + hash;
   const cached = getCached(key);
   if (cached) return cached;
-  const block = await rpc('getblock', [hash, true]);
-  await attachAddresses(block);
-  setCache(key, block);
-  return block;
+  if (inflight[key]) return inflight[key];
+  const work = (async () => {
+    const block = await rpc('getblock', [hash, true]);
+    const failed = await attachAddresses(block);
+    if (failed === 0) {
+      setCache(key, block);
+    } else {
+      console.warn(`Block ${String(hash).slice(0, 16)}... answered with ${failed} transaction lookup(s) failed - not cached`);
+    }
+    return block;
+  })();
+  inflight[key] = work.finally(() => { delete inflight[key]; });
+  return inflight[key];
 }
 
 // REST endpoint: /rest/chaininfo (with cache for expensive gettxoutsetinfo)
@@ -391,6 +464,7 @@ app.get('/rest/richlist/status', async (req, res) => {
 const server = app.listen(PORT, () => {
   console.log(`Triangles REST API running on http://localhost:${PORT}`);
   console.log(`Proxying to Triangles RPC at ${RPC_URL}`);
+  console.log(`RPC client: at most ${RPC_MAX_INFLIGHT} calls in flight, ${RPC_TIMEOUT_MS} ms timeout, one retry when the node refuses; polling every ${POLL_MS} ms`);
 });
 
 // WebSocket support for real-time updates
@@ -412,10 +486,14 @@ io.on('connection', (socket) => {
   });
 });
 
-// Poll for new blocks and network stats every 5 seconds
+// Poll for new blocks and network stats every POLL_MS (5 seconds, as before).
+// A tick is skipped while the previous poll is still waiting for the node.
 let lastNetworkInfo = null;
+let pollRunning = false;
 
 async function checkForNewBlocks() {
+  if (pollRunning) return;
+  pollRunning = true;
   try {
     const info = await rpc('getinfo');
     const currentHash = await rpc('getbestblockhash');
@@ -452,9 +530,10 @@ async function checkForNewBlocks() {
     }
   } catch (error) {
     console.error('Block polling error:', error.message);
+  } finally {
+    pollRunning = false;
   }
 }
 
-// Start polling (every 5 seconds for faster updates)
-setInterval(checkForNewBlocks, 5000);
+setInterval(checkForNewBlocks, POLL_MS);
 checkForNewBlocks(); // Initial check
